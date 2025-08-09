@@ -1,0 +1,243 @@
+/* Mass Command Timer – Limit červených útoků (Large Attacks) přes GetIncsForPlayer
+   Autor: vanousek74 + ChatGPT
+   Popis:
+   - Při spuštění se zeptá na LIMIT a seznam HRÁČŮ (oddělených čárkou).
+   - Zajistí panel "Get Incs for Player" (twscripts), pro každého hráče načte tabulku.
+   - Sečte "Large Attacks" na každé souřadnici (agregace napříč hráči).
+   - V Mass Command Timeru nechá jen ty cíle (Destination Coordinates), kde je počet červených útoků < LIMIT.
+   - Napojí se na tlačítko "Calculate times" – po každém přepočtu znovu aplikuje filtr.
+*/
+
+(function () {
+  'use strict';
+  if (typeof $ === 'undefined') { alert('Spusť skript přímo ve hře (jQuery).'); return; }
+
+  // ---- Vstup od uživatele
+  let limit = parseInt(prompt('Max. počet červených útoků (Large Attacks) na cíl:', '3'), 10);
+  if (!Number.isFinite(limit) || limit < 0) limit = 3;
+
+  let playersRaw = prompt('Zadej jména hráčů (odděl čárkou):', '');
+  const players = (playersRaw || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  if (players.length === 0) {
+    alert('Nezadal jsi žádného hráče – skript ukončen.');
+    return;
+  }
+
+  const sleep = ms => new Promise(res => setTimeout(res, ms));
+  const COORD_RE = /(\d{3}\|\d{3})/;
+
+  // ---- Pomocné: nalezení textarea s Destination Coordinates v Mass Command Timeru
+  function getDestinationsTextarea() {
+    // prioritní známé selektory
+    let $ta = $('#destinations');
+    if ($ta.length) return $ta;
+
+    // hledání podle popisku "Destination Coordinates" v okolí textarea
+    const $labels = $('label, b, strong, th, td, div, span').filter(function () {
+      const t = $(this).text().toLowerCase();
+      return t.includes('destination coordinates') || t.includes('cílové souřadnice') || t.includes('destin');
+    });
+
+    for (const el of $labels.toArray()) {
+      const $near = $(el).closest('table, form, fieldset, div').find('textarea');
+      if ($near.length) return $near.first();
+    }
+
+    // fallback: první textarea, která obsahuje něco jako "123|456"
+    const $any = $('textarea').filter(function () {
+      const v = ($(this).val() || '').toString();
+      return COORD_RE.test(v);
+    });
+    if ($any.length) return $any.first();
+
+    // jako poslední možnost vezmeme první textarea na stránce
+    return $('textarea').first();
+  }
+
+  function parseDestinations() {
+    const $ta = getDestinationsTextarea();
+    if (!$ta.length) return [];
+    return ($ta.val() || '')
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(s => COORD_RE.test(s));
+  }
+
+  function setDestinations(coords) {
+    const $ta = getDestinationsTextarea();
+    if ($ta.length) $ta.val(coords.join('\n'));
+  }
+
+  // ---- Zajištění panelu GetIncsForPlayer (twscripts)
+  async function ensureGetIncsPanel() {
+    let $panel = findGetIncsPanel();
+    if ($panel.length) return $panel;
+
+    // načti oficiální skript (když ještě není)
+    try {
+      await $.getScript('https://twscripts.dev/scripts/getIncsForPlayer.js');
+      await sleep(600);
+    } catch (e) {
+      console.warn('Nepodařilo se načíst getIncsForPlayer.js', e);
+    }
+
+    // zkus najít znovu
+    $panel = findGetIncsPanel();
+    if ($panel.length) return $panel;
+
+    alert('Nenašel jsem panel "Get Incs for Player". Otevři ho ručně (nebo zkus spustit znovu).');
+    throw new Error('GetIncs panel not found');
+  }
+
+  function findGetIncsPanel() {
+    // hledáme kontejner, který má input pro hráče a tlačítko "Get"/"Načíst" a tabulku s výsledky
+    let $p = $('div, section, form').filter(function () {
+      const $c = $(this);
+      const hasInput = $c.find('input[type="text"], input[name*="player"]').length > 0;
+      const hasBtn = $c.find('button, input[type="submit"], a').filter(function () {
+        const t = $(this).text().toLowerCase();
+        return t.includes('get') || t.includes('načíst') || t.includes('získat');
+      }).length > 0;
+      const hasTitle = $c.text().toLowerCase().includes('get incs for player') ||
+                       $c.text().toLowerCase().includes('příchozí útoky');
+      return (hasInput && hasBtn) || hasTitle;
+    }).first();
+
+    return $p;
+  }
+
+  async function queryPlayerInPanel($panel, playerName) {
+    // zkus najít text input pro jméno a tlačítko
+    let $input = $panel.find('input[type="text"], input[name*="player"]').filter(':visible').first();
+    let $btn = $panel.find('button, input[type="submit"], a').filter(':visible').filter(function () {
+      const t = $(this).text().toLowerCase();
+      return t.includes('get') || t.includes('načíst') || t.includes('získat');
+    }).first();
+
+    // fallback – když je panel renderovaný jinde
+    if (!$input.length) $input = $('input[type="text"], input[name*="player"]').filter(':visible').first();
+    if (!$btn.length)   $btn   = $('button, input[type="submit"], a').filter(':visible').filter(function () {
+      const t = $(this).text().toLowerCase();
+      return t.includes('get') || t.includes('načíst') || t.includes('získat');
+    }).first();
+
+    if (!$input.length || !$btn.length) throw new Error('V panelu chybí input nebo tlačítko Get/Načíst.');
+
+    $input.val(playerName).trigger('input');
+    await sleep(120);
+    $btn.trigger('click');
+    // počkejme na načtení tabulky
+    await sleep(1200);
+  }
+
+  // ---- Parsování tabulek s "Large Attacks"
+  function scrapeLargeAttacks($root) {
+    // hledáme tabulky, co mají hlavičku "Village/Vesnice" a "Large Attacks"
+    let $tables = $root.find('table');
+    if (!$tables.length) $tables = $('table');
+
+    const totals = {}; // coord -> count
+    $tables.each(function () {
+      const $tbl = $(this);
+      const headers = $tbl.find('th').map(function () { return $(this).text().trim().toLowerCase(); }).get();
+
+      const idxVillage = headers.findIndex(h => h.includes('village') || h.includes('vesnice'));
+      const idxLarge   = headers.findIndex(h => h.includes('large')); // "Large Attacks"
+
+      if (idxVillage === -1 || idxLarge === -1) return;
+
+      $tbl.find('tbody tr, tr:has(td)').each(function () {
+        const $tds = $(this).find('td');
+        if ($tds.length === 0) return;
+
+        const vText = ($tds.eq(idxVillage).text() || '').trim();
+        const m = vText.match(COORD_RE);
+        if (!m) return;
+        const coord = m[1];
+
+        const largeText = ($tds.eq(idxLarge).text() || '').replace(/\s+/g, '').toLowerCase();
+        const num = parseInt((largeText.match(/\d+/) || ['0'])[0], 10);
+        if (!Number.isFinite(num)) return;
+
+        totals[coord] = (totals[coord] || 0) + num;
+      });
+    });
+
+    return totals;
+  }
+
+  async function collectTotalsForPlayers(players) {
+    const $panel = await ensureGetIncsPanel();
+    const totals = {}; // coord -> count
+
+    for (const name of players) {
+      try {
+        await queryPlayerInPanel($panel, name);
+        // parsuj z panelu i z dokumentu (některé skripty renderují výsledky mimo vlastní kontejner)
+        const t1 = scrapeLargeAttacks($panel);
+        const t2 = scrapeLargeAttacks($(document.body));
+        // sloučit
+        const merged = Object.assign({}, t1);
+        Object.keys(t2).forEach(k => { merged[k] = (merged[k] || 0) + t2[k]; });
+
+        Object.keys(merged).forEach(coord => {
+          totals[coord] = (totals[coord] || 0) + merged[coord];
+        });
+
+        await sleep(500);
+      } catch (e) {
+        console.warn('[MassTimerLimit] Nepodařilo se načíst hráče:', name, e);
+      }
+    }
+
+    return totals;
+  }
+
+  async function applyLimit() {
+    const targets = parseDestinations();
+    if (targets.length === 0) {
+      alert('V Mass Command Timeru nejsou žádné Destination Coordinates.');
+      return;
+    }
+
+    const totals = await collectTotalsForPlayers(players);
+    const allowed = targets.filter(c => (totals[c] || 0) < limit);
+    setDestinations(allowed);
+
+    console.log('[MassTimerLimit] Limit:', limit, 'Players:', players, 'Totals:', totals, 'Allowed:', allowed);
+  }
+
+  // ---- Napojení na "Calculate times"
+  function hookCalculate() {
+    const tryHook = () => {
+      // několik možných selektorů tlačítka
+      const $btn = $('#calculate_times, button:contains("Calculate times"), button:contains("Přepočítat"), input[type="button"][value*="Calculate"], input[type="submit"][value*="Calculate"]').first();
+      if ($btn.length) {
+        $btn.off('click.massTimerLimit').on('click.massTimerLimit', async function () {
+          // necháme původní skript přepočítat, pak filtrujeme
+          await sleep(400);
+          await applyLimit();
+        });
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryHook()) {
+      let tries = 10;
+      const iv = setInterval(() => {
+        if (tryHook() || --tries <= 0) clearInterval(iv);
+      }, 400);
+    }
+  }
+
+  // start
+  hookCalculate();
+  // proveď jednou hned (když jsou destinace už vyplněné)
+  applyLimit().catch(() => { /* ticho – panel lze otevřít a kliknout znovu */ });
+
+})();
